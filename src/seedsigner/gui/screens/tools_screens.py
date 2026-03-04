@@ -57,7 +57,9 @@ class ToolsImageEntropyLivePreviewScreen(BaseScreen):
         is_maybe_still_holding = True
 
         while True:
-            if self.hw_inputs.check_for_low(HardwareButtonsConstants.KEY_LEFT):
+            has_input = self.hw_inputs.has_any_input()
+            input_left = self.hw_inputs.get_last_pos()[0] < self.canvas_width / 2
+            if has_input and input_left:
                 # Have to manually update last input time since we're not in a wait_for loop
                 self.hw_inputs.update_last_input_time()
                 self.words = []
@@ -125,12 +127,12 @@ class ToolsImageEntropyLivePreviewScreen(BaseScreen):
                 # isn't still holding down the initial button press that brought them
                 # into this flow. It is then safe to arm the loop to trigger the final
                 # image capture for whenever the *next* ANYCLICK button is pressed.
-                if not self.hw_inputs.check_for_low(keys=HardwareButtonsConstants.KEYS__ANYCLICK):
+                if not has_input:
                     # Confirmed that all ANYCLICK buttons are released. The next click
                     # can now trigger the final image capture.
                     is_maybe_still_holding = False
 
-                elif not is_maybe_still_holding:
+                elif not is_maybe_still_holding and not input_left:
                     # We passed the above check; this is a fresh, explicit click. We can
                     # now capture the final image and exit this loop.
 
@@ -280,12 +282,13 @@ class ToolsImageEntropyFinalImageScreen(BaseScreen):
         # screen appears. We can't let that held button auto-dismiss the final image
         # review here. Wait until every button has been released before listening for the
         # accept/reshoot decision.
-        while self.hw_inputs.check_for_low(keys=[HardwareButtonsConstants.KEY_LEFT, HardwareButtonsConstants.KEY_RIGHT] + HardwareButtonsConstants.KEYS__ANYCLICK):
+        while self.hw_inputs.has_any_input():
             time.sleep(0.01)
 
         # LEFT = reshoot, RIGHT / ANYCLICK = accept
-        input = self.hw_inputs.wait_for([HardwareButtonsConstants.KEY_LEFT, HardwareButtonsConstants.KEY_RIGHT] + HardwareButtonsConstants.KEYS__ANYCLICK)
-        if input == HardwareButtonsConstants.KEY_LEFT:
+        while not self.hw_inputs.has_any_input():
+            time.sleep(0.1)
+        if self.hw_inputs.get_last_pos()[0] < self.canvas_width / 2:
             return RET_CODE__BACK_BUTTON
 
 

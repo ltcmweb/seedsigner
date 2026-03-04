@@ -1,11 +1,17 @@
 import os
 import struct
 import subprocess
+import sys
 
 from . import msg
 
 def do_req(f, req):
     cmd = os.path.join(os.path.dirname(__file__), "mweb")
+    if hasattr(sys, "getandroidapilevel"):
+        from jnius import autoclass
+        activity = autoclass("org.kivy.android.PythonActivity").mActivity
+        dir = activity.getApplicationInfo().nativeLibraryDir
+        cmd = os.path.join(dir, "libmweb.so")
     res = subprocess.run([cmd, f], input=req, capture_output=True)
     if res.stdout: return res.stdout
     raise ValueError(res.stderr.decode())
