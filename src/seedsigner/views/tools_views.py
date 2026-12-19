@@ -707,7 +707,7 @@ class ToolsAddressExplorerAddressListView(View):
                 if "xpub" in data:
                     # Single sig explore from seed
                     if "script_type" in data and data["script_type"] == SettingsConstants.MWEB:
-                        key = bip32.HDKey.from_seed(data["seed_num"].seed_bytes, version=NETWORKS[data["embit_network"]]["xprv"]).derive(data["derivation_path"])
+                        key = bip32.HDKey.from_seed(data["seed"].seed_bytes, version=NETWORKS[data["embit_network"]]["xprv"]).derive(data["derivation_path"])
                         if self.is_change:
                             addresses = mweb_addresses(key, 0, 1)
                         else:
