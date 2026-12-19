@@ -7,12 +7,14 @@ import sys
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from PIL import ImageFont
 from unittest.mock import Mock, patch, MagicMock
 
-from embit import compact
 from embit.psbt import PSBT, OutputScope
 from embit.script import Script
+
+from seedsigner.helpers.version import Version, VersionUtils
 
 # Prevent importing modules w/Raspi hardware dependencies.
 # These must precede any SeedSigner imports.
@@ -45,6 +47,7 @@ from seedsigner.views.screensaver import OpeningSplashView
 from seedsigner.views.view import CameraConnectionErrorView, NetworkMismatchErrorView, OptionDisabledView, PowerOffView
 
 from .utils import ScreenshotComplete, ScreenshotConfig, ScreenshotRenderer
+from psbt_testing_util import op_return_script
 
 import warnings; warnings.warn = lambda *args, **kwargs: None
 
@@ -79,32 +82,61 @@ BASE64_MULTISIG_PSBT = """cHNidP8BAP06AQIAAAAC5l4E3oEjI+H0im8t/K2nLmF5iJFdKEiuQs
 mnemonic_12b = ["abandon"] * 11 + ["about"]
 seed_12b = Seed(mnemonic=mnemonic_12b, wordlist_language_code=SettingsConstants.WORDLIST_LANGUAGE__ENGLISH)
 
-def add_op_return_to_psbt(psbt: PSBT, raw_payload_data: bytes):
-    data = (compact.to_bytes(OPCODES.OP_RETURN) + 
-        compact.to_bytes(OPCODES.OP_PUSHDATA1) + 
-        compact.to_bytes(len(raw_payload_data)) +
-        raw_payload_data)
-    script = Script(data)
+def add_op_return_to_psbt(psbt: PSBT, raw_payload_data: bytes, value: int = 0):
+    if raw_payload_data:
+        script = op_return_script(raw_payload_data)
+    else:
+        # A bare OP_RETURN, with no push at all. op_return_script(b"") would add an
+        # empty push.
+        script = Script(bytes([OPCODES.OP_RETURN]))
     output = OutputScope()
     output.script_pubkey = script
-    output.value = 0
+    output.value = value
+
+    if value > 0:
+        # Take the value from an existing output; otherwise the outputs would exceed the
+        # inputs and the fee would go negative.
+        psbt.outputs[0].value -= value
+
     psbt.outputs.append(output)
     return psbt.to_string()
 
+
+def keep_only_last_output(psbt: PSBT) -> PSBT:
+    """
+        Reduces the outputs to just the last one. The other outputs' value is added to
+        that remaining output, so the fee stays what the base psbt paid; dropping it
+        instead would turn several BTC into fee and trip the high fee warning on screens
+        that have nothing to do with fees.
+    """
+    output = psbt.outputs[-1]
+    output.value += sum(dropped.value for dropped in psbt.outputs[:-1])
+    psbt.outputs.clear()
+    psbt.outputs.append(output)
+    return psbt
+
+
 # Prep a PSBT with a human-readable OP_RETURN
 raw_payload_data = "Chancellor on the brink of third bailout for banks".encode()
-psbt = PSBT.from_base64(BASE64_MULTISIG_PSBT)
-
-# Simplify the output side
-output = psbt.outputs[-1]
-psbt.outputs.clear()
-psbt.outputs.append(output)
-assert len(psbt.outputs) == 1
+psbt = keep_only_last_output(PSBT.from_base64(BASE64_MULTISIG_PSBT))
 BASE64_PSBT_WITH_OP_RETURN_TEXT = add_op_return_to_psbt(psbt, raw_payload_data)
 
 # Prep a PSBT with a (repeatably) random 80-byte OP_RETURN
 random.seed(6102)
 BASE64_PSBT_WITH_OP_RETURN_RAW_BYTES = add_op_return_to_psbt(PSBT.from_base64(BASE64_MULTISIG_PSBT), random.randbytes(80))
+
+# Too long for one screen, so it is cut and says how much wasn't shown. Bitcoin Core v30
+# allows up to 100,000 bytes by default, so sizes like this are now ordinary.
+BASE64_PSBT_WITH_OP_RETURN_TRUNCATED = add_op_return_to_psbt(PSBT.from_base64(BASE64_MULTISIG_PSBT), b" ".join([raw_payload_data] * 80))
+
+# A bare OP_RETURN: an output that exists and pushes nothing
+BASE64_PSBT_WITH_OP_RETURN_EMPTY = add_op_return_to_psbt(PSBT.from_base64(BASE64_MULTISIG_PSBT), b"")
+
+# Three OP_RETURN outputs where only the second burns sats
+psbt = keep_only_last_output(PSBT.from_base64(BASE64_MULTISIG_PSBT))
+add_op_return_to_psbt(psbt, "Hello, world".encode())
+add_op_return_to_psbt(psbt, raw_payload_data, value=50_000)
+BASE64_PSBT_WITH_ONE_BURNING_OP_RETURN = add_op_return_to_psbt(psbt, random.randbytes(32))
 
 mnemonic_12 = "forum undo fragile fade shy sign arrest garment culture tube off merit".split()
 mnemonic_24 = "attack pizza motion avocado network gather crop fresh patrol unusual wild holiday candy pony ranch winter theme error hybrid van cereal salon goddess expire".split()
@@ -113,6 +145,25 @@ seed_24 = Seed(mnemonic=mnemonic_24, passphrase="some-PASS*phrase9", wordlist_la
 seed_24_w_passphrase = Seed(mnemonic=mnemonic_24, passphrase="some-PASS*phrase9", wordlist_language_code=SettingsConstants.WORDLIST_LANGUAGE__ENGLISH)
 
 MULTISIG_WALLET_DESCRIPTOR = """wsh(sortedmulti(1,[22bde1a9/48h/1h/0h/2h]tpubDFfsBrmpj226ZYiRszYi2qK6iGvh2vkkghfGB2YiRUVY4rqqedHCFEgw12FwDkm7rUoVtq9wLTKc6BN2sxswvQeQgp7m8st4FP8WtP8go76/{0,1}/*,[73c5da0a/48h/1h/0h/2h]tpubDFH9dgzveyD8zTbPUFuLrGmCydNvxehyNdUXKJAQN8x4aZ4j6UZqGfnqFrD4NqyaTVGKbvEW54tsvPTK2UoSbCC1PJY8iCNiwTL3RWZEheQ/{0,1}/*))#3jhtf6yx"""
+
+# The same multisig PSBT with its wallet's xpubs added as global xpubs, so that its
+# cosigners resolve
+psbt = PSBT.from_base64(BASE64_MULTISIG_PSBT)
+for key in embit.descriptor.Descriptor.from_string(MULTISIG_WALLET_DESCRIPTOR).keys:
+    psbt.xpubs[key.key] = embit.psbt.DerivationPath(key.fingerprint, key.derivation)
+BASE64_MULTISIG_PSBT_WITH_GLOBAL_XPUBS = psbt.to_string()
+
+# Grab the most recent release version info for the "release build" splash screenshots.
+(latest_release_version_name, latest_release_version_timestamp) = VersionUtils._fetch_latest_seedsigner_release_tag()
+if not latest_release_version_name or not latest_release_version_timestamp:
+    # The fetch can fail (offline, or the unauthenticated GitHub API rate-limit that
+    # shared CI runners regularly hit). Substitute a placeholder so the "release build"
+    # screenshots still render, rather than feeding None into the Version mock (which
+    # would otherwise crash both the splash screen and the Version settings screen on
+    # None slicing / len()).
+    print("Could not fetch latest release version from GitHub; using a placeholder")
+    latest_release_version_name = latest_release_version_name or "version_not_available"
+    latest_release_version_timestamp = latest_release_version_timestamp or datetime(1970, 1, 1)
 
 
 # Wrap QRDisplayScreen's `render_brightness_tip` in a simple View + Screen so we
@@ -183,7 +234,7 @@ def generate_screenshots(locale):
         # Message signing data
         derivation_path = "m/84h/0h/0h/0/0"
         controller.sign_message_data = {
-            "seed_num": 0,
+            "seed": seed_12,
             "derivation_path": derivation_path,
             "message": "I attest that I control this bitcoin address blah blah blah",
             "addr_format": embit_utils.parse_derivation_path(derivation_path)
@@ -211,6 +262,9 @@ def generate_screenshots(locale):
 
         # Add the top level "General" settings menu and entries
         settings_views_list.append(ScreenshotConfig(settings_views.SettingsMenuView))
+
+        # Scroll the general settings to the bottom
+        settings_views_list.append(ScreenshotConfig(settings_views.SettingsMenuView, dict(selected_button_option=settings_views.SettingsMenuView.VERSION), screenshot_name="SettingsMenuView_2"))
         add_settings_entries(SettingsConstants.VISIBILITY__GENERAL)
 
         # Add the "Advanced" menu...
@@ -263,8 +317,32 @@ def generate_screenshots(locale):
 
 
         @contextmanager
+        def mock_single_sig_psbt_with_distant_change_loaded():
+            with mock_single_sig_psbt_loaded():
+                # Show the change at a large address index, flagged as beyond the window
+                change_output = controller.psbt_parser.change_data[0]
+                change_output["verified_derivation_path"] = change_output["verified_derivation_path"][:-1] + [20000]
+                change_output["address_index_beyond_window"] = True
+                yield
+
+
+        @contextmanager
+        def mock_single_sig_psbt_with_every_warning_loaded():
+            with mock_single_sig_psbt_loaded():
+                # List every warning so each one can be shown by its index
+                with patch.object(controller.psbt_parser, "warnings", [PSBTParser.WARNING__HIGH_FEE, PSBTParser.WARNING__NO_CHANGE, PSBTParser.WARNING__CHANGE_ADDRESS_INDEX_BEYOND_WINDOW]):
+                    yield
+
+
+        @contextmanager
         def mock_multisig_psbt_loaded():
             with mock_load_psbt(BASE64_MULTISIG_PSBT):
+                yield
+
+
+        @contextmanager
+        def mock_multisig_psbt_with_global_xpubs_loaded():
+            with mock_load_psbt(BASE64_MULTISIG_PSBT_WITH_GLOBAL_XPUBS):
                 yield
 
 
@@ -278,6 +356,8 @@ def generate_screenshots(locale):
         def mock_multisig_psbt_and_descriptor_loaded():
             with mock_multisig_psbt_loaded():
                 with mock_multisig_wallet_descriptor_loaded():
+                    # The change is verified when the descriptor arrives
+                    controller.psbt_parser.verify_multisig_descriptor(controller.multisig_wallet_descriptor)
                     yield
 
 
@@ -316,10 +396,31 @@ def generate_screenshots(locale):
                 yield
 
 
+        @contextmanager
+        def mock_psbt_with_one_burning_op_return_loaded():
+            with mock_load_psbt(BASE64_PSBT_WITH_ONE_BURNING_OP_RETURN):
+                yield
+
+
+        @contextmanager
+        def mock_version_to_most_recent_release():
+            # Patch the Version get_* calls to the most recent release
+            with patch.multiple(Version,
+                get_version_name=Mock(return_value=latest_release_version_name),
+                get_version_fork=Mock(return_value="SeedSigner"),
+                get_version_timestamp=Mock(return_value=latest_release_version_timestamp),
+                get_short_commit_hash=Mock(return_value="abcd1234")  # dummy value should be ignored
+            ):
+                # Also have to mock us into SeedSigner OS
+                with patch("seedsigner.models.settings.Settings.HOSTNAME", Settings.SEEDSIGNER_OS):
+                    yield
+
+
         screenshot_sections = {
             "Main Menu Views": [
-                ScreenshotConfig(OpeningSplashView, dict(force_partner_logos=True)),
-                ScreenshotConfig(OpeningSplashView, dict(force_partner_logos=False), screenshot_name="OpeningSplashView_no_partner_logos"),
+                ScreenshotConfig(OpeningSplashView, dict(force_partner_logos=True), mock_context_manager=mock_version_to_most_recent_release),
+                ScreenshotConfig(OpeningSplashView, dict(force_partner_logos=False), screenshot_name="OpeningSplashView_no_partner_logos", mock_context_manager=mock_version_to_most_recent_release),
+                ScreenshotConfig(OpeningSplashView, dict(force_partner_logos=True),  screenshot_name="OpeningSplashView_current_git_state"),
                 ScreenshotConfig(MainMenuView),
                 ScreenshotConfig(MainMenuView, screenshot_name='MainMenuView_SDCardStateChangeToast_removed',  toast_thread=SDCardStateChangeToastManagerThread(action=MicroSD.ACTION__REMOVED, activation_delay=0, duration=0)),
                 ScreenshotConfig(MainMenuView, screenshot_name='MainMenuView_SDCardStateChangeToast_inserted', toast_thread=SDCardStateChangeToastManagerThread(action=MicroSD.ACTION__INSERTED, activation_delay=0, duration=0)),
@@ -349,51 +450,52 @@ def generate_screenshots(locale):
                 ScreenshotConfig(seed_views.SeedAddPassphraseExitDialogView),
                 ScreenshotConfig(seed_views.SeedReviewPassphraseView),
                 
-                ScreenshotConfig(seed_views.SeedOptionsView, dict(seed_num=0)),
-                ScreenshotConfig(seed_views.SeedBackupView,  dict(seed_num=0)),
-                ScreenshotConfig(seed_views.SeedExportXpubSigTypeView,          dict(seed_num=0)),
-                ScreenshotConfig(seed_views.SeedExportXpubScriptTypeView,       dict(seed_num=0, sig_type="msig")),
-                ScreenshotConfig(seed_views.SeedExportXpubCustomDerivationView, dict(seed_num=0, sig_type="ss",   script_type="")),
-                ScreenshotConfig(seed_views.SeedExportXpubQRFormatView,         dict(seed_num=0, sig_type="ss",   script_type="nat")),
-                ScreenshotConfig(seed_views.SeedExportXpubWarningView,          dict(seed_num=0, sig_type="msig", script_type="nes", xpub_qr_format="urca", custom_derivation="")),
-                ScreenshotConfig(seed_views.SeedExportXpubDetailsView,          dict(seed_num=0, sig_type="ss",   script_type="nat", xpub_qr_format="urca", custom_derivation="")),
-                ScreenshotConfig(SeedExportXpubQR_ScreenBrightnessView,         dict(seed_num=0, xpub_qr_format="urca", derivation_path="m/84'/0'/0'")),
+                ScreenshotConfig(seed_views.SeedOptionsView, dict(seed=seed_12)),
+                ScreenshotConfig(seed_views.SeedBackupView,  dict(seed=seed_12)),
+                ScreenshotConfig(seed_views.SeedExportXpubSigTypeView,          dict(seed=seed_12)),
+                ScreenshotConfig(seed_views.SeedExportXpubScriptTypeView,       dict(seed=seed_12, sig_type="msig")),
+                ScreenshotConfig(seed_views.SeedExportXpubCustomDerivationView, dict(seed=seed_12, sig_type="ss",   script_type="")),
+                ScreenshotConfig(seed_views.SeedExportXpubQRFormatView,         dict(seed=seed_12, sig_type="ss",   script_type="nat")),
+                ScreenshotConfig(seed_views.SeedExportXpubWarningView,          dict(seed=seed_12, sig_type="msig", script_type="nes", xpub_qr_format="urca", custom_derivation="")),
+                ScreenshotConfig(seed_views.SeedExportXpubDetailsView,          dict(seed=seed_12, sig_type="ss",   script_type="nat", xpub_qr_format="urca", custom_derivation="")),
+                ScreenshotConfig(SeedExportXpubQR_ScreenBrightnessView,         dict(seed=seed_12, xpub_qr_format="urca", derivation_path="m/84'/0'/0'")),
 
-                ScreenshotConfig(seed_views.SeedWordsWarningView, dict(seed_num=0)),
-                ScreenshotConfig(seed_views.SeedWordsView, dict(seed_num=0)),
-                ScreenshotConfig(seed_views.SeedWordsView, dict(seed_num=0, page_index=2), screenshot_name="SeedWordsView_2"),
-                ScreenshotConfig(seed_views.SeedBIP85SelectNumWordsView,     dict(seed_num=0)),
-                ScreenshotConfig(seed_views.SeedBIP85SelectChildIndexView,   dict(seed_num=0, num_words=24)),
-                ScreenshotConfig(seed_views.SeedBIP85InvalidChildIndexView,  dict(seed_num=0, num_words=12)), 
-                ScreenshotConfig(seed_views.SeedWordsBackupTestPromptView,   dict(seed_num=0)),
-                ScreenshotConfig(seed_views.SeedWordsBackupTestView,         dict(seed_num=0, rand_seed=6102)),
-                ScreenshotConfig(seed_views.SeedWordsBackupTestMistakeView,  dict(seed_num=0, cur_index=7, wrong_word="satoshi")),
-                ScreenshotConfig(seed_views.SeedWordsBackupTestSuccessView,  dict(seed_num=0)),
-                ScreenshotConfig(seed_views.SeedTranscribeSeedQRFormatView,  dict(seed_num=0)),
-                ScreenshotConfig(seed_views.SeedTranscribeSeedQRWarningView, dict(seed_num=0)),
-                ScreenshotConfig(seed_views.SeedTranscribeSeedQRWholeQRView,  dict(seed_num=0, seedqr_format=QRType.SEED__COMPACTSEEDQR, num_modules=21), screenshot_name="SeedTranscribeSeedQRWholeQRView_12_Compact"),
-                ScreenshotConfig(seed_views.SeedTranscribeSeedQRWholeQRView,  dict(seed_num=0, seedqr_format=QRType.SEED__SEEDQR, num_modules=25),        screenshot_name="SeedTranscribeSeedQRWholeQRView_12_Standard"),
-                ScreenshotConfig(seed_views.SeedTranscribeSeedQRWholeQRView,  dict(seed_num=2, seedqr_format=QRType.SEED__COMPACTSEEDQR, num_modules=25), screenshot_name="SeedTranscribeSeedQRWholeQRView_24_Compact"),
-                ScreenshotConfig(seed_views.SeedTranscribeSeedQRWholeQRView,  dict(seed_num=2, seedqr_format=QRType.SEED__SEEDQR, num_modules=29),        screenshot_name="SeedTranscribeSeedQRWholeQRView_24_Standard"),
-                ScreenshotConfig(seed_views.SeedTranscribeSeedQRZoomedInView, dict(seed_num=0, seedqr_format=QRType.SEED__COMPACTSEEDQR, initial_zone_x=1, initial_zone_y=1), screenshot_name="SeedTranscribeSeedQRZoomedInView_12_Compact"),
-                ScreenshotConfig(seed_views.SeedTranscribeSeedQRZoomedInView, dict(seed_num=0, seedqr_format=QRType.SEED__SEEDQR, initial_zone_x=2, initial_zone_y=2),        screenshot_name="SeedTranscribeSeedQRZoomedInView_12_Standard"),
+                ScreenshotConfig(seed_views.SeedWordsWarningView, dict(seed=seed_12)),
+                ScreenshotConfig(seed_views.SeedWordsView, dict(seed=seed_12)),
+                ScreenshotConfig(seed_views.SeedWordsView, dict(seed=seed_12, page_index=2), screenshot_name="SeedWordsView_2"),
+                ScreenshotConfig(seed_views.SeedBIP85SelectNumWordsView,     dict(seed=seed_12)),
+                ScreenshotConfig(seed_views.SeedBIP85SelectChildIndexView,   dict(seed=seed_12, num_words=24)),
+                ScreenshotConfig(seed_views.SeedBIP85InvalidChildIndexView,  dict(seed=seed_12, num_words=12)), 
+                ScreenshotConfig(seed_views.SeedWordsBackupTestPromptView,   dict(seed=seed_12)),
+                ScreenshotConfig(seed_views.SeedWordsBackupTestView,         dict(seed=seed_12, rand_seed=6102)),
+                ScreenshotConfig(seed_views.SeedWordsBackupTestMistakeView,  dict(seed=seed_12, cur_index=7, wrong_word="satoshi")),
+                ScreenshotConfig(seed_views.SeedWordsBackupTestSuccessView,  dict(seed=seed_12)),
+                ScreenshotConfig(seed_views.SeedTranscribeSeedQRFormatView,  dict(seed=seed_12)),
+                ScreenshotConfig(seed_views.SeedTranscribeSeedQRWarningView, dict(seed=seed_12)),
+                ScreenshotConfig(seed_views.SeedTranscribeSeedQRWholeQRView,  dict(seed=seed_12, seedqr_format=QRType.SEED__COMPACTSEEDQR, num_modules=21), screenshot_name="SeedTranscribeSeedQRWholeQRView_12_Compact"),
+                ScreenshotConfig(seed_views.SeedTranscribeSeedQRWholeQRView,  dict(seed=seed_12, seedqr_format=QRType.SEED__SEEDQR, num_modules=25),        screenshot_name="SeedTranscribeSeedQRWholeQRView_12_Standard"),
+                ScreenshotConfig(seed_views.SeedTranscribeSeedQRWholeQRView,  dict(seed=seed_24, seedqr_format=QRType.SEED__COMPACTSEEDQR, num_modules=25), screenshot_name="SeedTranscribeSeedQRWholeQRView_24_Compact"),
+                ScreenshotConfig(seed_views.SeedTranscribeSeedQRWholeQRView,  dict(seed=seed_24, seedqr_format=QRType.SEED__SEEDQR, num_modules=29),        screenshot_name="SeedTranscribeSeedQRWholeQRView_24_Standard"),
+                ScreenshotConfig(seed_views.SeedTranscribeSeedQRZoomedInView, dict(seed=seed_12, seedqr_format=QRType.SEED__COMPACTSEEDQR, initial_zone_x=1, initial_zone_y=1), screenshot_name="SeedTranscribeSeedQRZoomedInView_12_Compact"),
+                ScreenshotConfig(seed_views.SeedTranscribeSeedQRZoomedInView, dict(seed=seed_12, seedqr_format=QRType.SEED__SEEDQR, initial_zone_x=2, initial_zone_y=2),        screenshot_name="SeedTranscribeSeedQRZoomedInView_12_Standard"),
 
-                ScreenshotConfig(seed_views.SeedTranscribeSeedQRConfirmQRPromptView, dict(seed_num=0)),
+                ScreenshotConfig(seed_views.SeedTranscribeSeedQRConfirmQRPromptView, dict(seed=seed_12)),
                 ScreenshotConfig(seed_views.SeedTranscribeSeedQRConfirmWrongSeedView),
                 ScreenshotConfig(seed_views.SeedTranscribeSeedQRConfirmInvalidQRView),
-                ScreenshotConfig(seed_views.SeedTranscribeSeedQRConfirmSuccessView, dict(seed_num=0)),
+                ScreenshotConfig(seed_views.SeedTranscribeSeedQRConfirmSuccessView, dict(seed=seed_12)),
 
                 # Screenshot can't render live preview screens
-                # ScreenshotConfig(seed_views.SeedTranscribeSeedQRConfirmScanView, dict(seed_num=0)),
+                # ScreenshotConfig(seed_views.SeedTranscribeSeedQRConfirmScanView, dict(seed=seed_12)),
 
                 ScreenshotConfig(seed_views.SeedSelectSeedView, dict(flow=Controller.FLOW__VERIFY_SINGLESIG_ADDR), screenshot_name="SeedSelectSeedView_address_verification"),
                 ScreenshotConfig(seed_views.AddressVerificationSigTypeView),
-                ScreenshotConfig(seed_views.SeedAddressVerificationView,        dict(seed_num=0), mock_context_manager=mock_address_verification_data_loaded),
-                ScreenshotConfig(seed_views.SeedAddressVerificationSuccessView, dict(seed_num=0), mock_context_manager=mock_address_verification_data_loaded),
+                ScreenshotConfig(seed_views.SeedAddressVerificationView, dict(seed=seed_12), mock_context_manager=mock_address_verification_data_loaded),
+                ScreenshotConfig(seed_views.SeedAddressVerificationSuccessView,              mock_context_manager=mock_address_verification_data_loaded),
 
                 ScreenshotConfig(seed_views.LoadMultisigWalletDescriptorView),
                 ScreenshotConfig(seed_views.MultisigWalletDescriptorView, mock_context_manager=mock_multisig_wallet_descriptor_loaded),
-                ScreenshotConfig(seed_views.SeedDiscardView, dict(seed_num=0)),
+                ScreenshotConfig(seed_views.UnsupportedMultisigDescriptorView),
+                ScreenshotConfig(seed_views.SeedDiscardView, dict(seed=seed_12)),
 
                 ScreenshotConfig(seed_views.SeedSelectSeedView, dict(flow=Controller.FLOW__SIGN_MESSAGE), screenshot_name="SeedSelectSeedView_sign_message"),
                 ScreenshotConfig(seed_views.SeedSignMessageConfirmMessageView),
@@ -404,22 +506,52 @@ def generate_screenshots(locale):
             "PSBT Views": [
                 ScreenshotConfig(psbt_views.PSBTSelectSeedView, mock_context_manager=mock_controller_psbt_seed_empty),
                 ScreenshotConfig(psbt_views.PSBTOverviewView,   mock_context_manager=mock_multisig_psbt_loaded),
-                ScreenshotConfig(psbt_views.PSBTUnsupportedScriptTypeWarningView),
-                ScreenshotConfig(psbt_views.PSBTNoChangeWarningView),
+                ScreenshotConfig(psbt_views.PSBTWarningView, dict(warning_index=0), screenshot_name="PSBTWarningView_high_fee",         mock_context_manager=mock_single_sig_psbt_with_every_warning_loaded),
+                ScreenshotConfig(psbt_views.PSBTWarningView, dict(warning_index=1), screenshot_name="PSBTWarningView_no_change",        mock_context_manager=mock_single_sig_psbt_with_every_warning_loaded),
+                ScreenshotConfig(psbt_views.PSBTWarningView, dict(warning_index=2), screenshot_name="PSBTWarningView_distant_address", mock_context_manager=mock_single_sig_psbt_with_every_warning_loaded),
                 ScreenshotConfig(psbt_views.PSBTMathView, mock_context_manager=mock_multisig_psbt_loaded),
                 ScreenshotConfig(psbt_views.PSBTAddressDetailsView, dict(address_num=0), mock_context_manager=mock_multisig_psbt_loaded),
 
                 ScreenshotConfig(psbt_views.PSBTChangeDetailsView, dict(change_address_num=0), screenshot_name="PSBTChangeDetailsView_single_sig_change_verified",        mock_context_manager=mock_single_sig_psbt_loaded),
                 ScreenshotConfig(psbt_views.PSBTChangeDetailsView, dict(change_address_num=1), screenshot_name="PSBTChangeDetailsView_single_sig_self_transfer_verified", mock_context_manager=mock_single_sig_psbt_loaded),
-                ScreenshotConfig(psbt_views.PSBTChangeDetailsView, dict(change_address_num=0), screenshot_name="PSBTChangeDetailsView_multisig_unverified", mock_context_manager=mock_multisig_psbt_loaded),
+                ScreenshotConfig(psbt_views.PSBTChangeDetailsView, dict(change_address_num=0), screenshot_name="PSBTChangeDetailsView_single_sig_change_distant_index", mock_context_manager=mock_single_sig_psbt_with_distant_change_loaded),
+                ScreenshotConfig(psbt_views.PSBTChangeDetailsView, dict(change_address_num=0), screenshot_name="PSBTChangeDetailsView_multisig_undecorated", mock_context_manager=mock_multisig_psbt_with_global_xpubs_loaded),
+                ScreenshotConfig(psbt_views.PSBTChangeDetailsView, dict(change_address_num=0), screenshot_name="PSBTChangeDetailsView_multisig_warning", mock_context_manager=mock_multisig_psbt_loaded),
+                ScreenshotConfig(psbt_views.PSBTChangeDetailsView, dict(change_address_num=1), screenshot_name="PSBTChangeDetailsView_multisig_self_transfer_warning", mock_context_manager=mock_multisig_psbt_loaded),
+                ScreenshotConfig(psbt_views.PSBTUnverifiedChangeWarningView, dict(change_address_num=0), screenshot_name="PSBTUnverifiedChangeWarningView_change",        mock_context_manager=mock_multisig_psbt_loaded),
+                ScreenshotConfig(psbt_views.PSBTUnverifiedChangeWarningView, dict(change_address_num=1), screenshot_name="PSBTUnverifiedChangeWarningView_self_transfer", mock_context_manager=mock_multisig_psbt_loaded),
                 ScreenshotConfig(psbt_views.PSBTChangeDetailsView, dict(change_address_num=0), screenshot_name="PSBTChangeDetailsView_multisig_verified",   mock_context_manager=mock_multisig_psbt_and_descriptor_loaded),
                 ScreenshotConfig(psbt_views.PSBTOverviewView, screenshot_name="PSBTOverviewView_op_return",    mock_context_manager=mock_psbt_with_op_return_loaded),
                 ScreenshotConfig(psbt_views.PSBTOpReturnView, screenshot_name="PSBTOpReturnView_text",         mock_context_manager=mock_psbt_with_op_return_loaded),
                 ScreenshotConfig(psbt_views.PSBTOpReturnView, screenshot_name="PSBTOpReturnView_raw_hex_data", mock_context_manager=mock_psbt_with_op_return_raw_bytes_loaded),
-                ScreenshotConfig(psbt_views.PSBTAddressVerificationFailedView, dict(is_change=True, is_multisig=False),  screenshot_name="PSBTAddressVerificationFailedView_singlesig_change"),
-                ScreenshotConfig(psbt_views.PSBTAddressVerificationFailedView, dict(is_change=False, is_multisig=False), screenshot_name="PSBTAddressVerificationFailedView_singlesig_selftransfer"),
-                ScreenshotConfig(psbt_views.PSBTAddressVerificationFailedView, dict(is_change=True, is_multisig=True),   screenshot_name="PSBTAddressVerificationFailedView_multisig_change"),
-                ScreenshotConfig(psbt_views.PSBTAddressVerificationFailedView, dict(is_change=False, is_multisig=True),  screenshot_name="PSBTAddressVerificationFailedView_multisig_selftransfer"),
+                ScreenshotConfig(psbt_views.PSBTOpReturnView, screenshot_name="PSBTOpReturnView_truncated",                   mock_context_manager=lambda: mock_load_psbt(BASE64_PSBT_WITH_OP_RETURN_TRUNCATED)),
+                ScreenshotConfig(psbt_views.PSBTOpReturnView, screenshot_name="PSBTOpReturnView_empty",                       mock_context_manager=lambda: mock_load_psbt(BASE64_PSBT_WITH_OP_RETURN_EMPTY)),
+                ScreenshotConfig(psbt_views.PSBTOverviewView, screenshot_name="PSBTOverviewView_op_return_burns_sats",                mock_context_manager=mock_psbt_with_one_burning_op_return_loaded),
+                ScreenshotConfig(psbt_views.PSBTWarningView, dict(warning_index=0), screenshot_name="PSBTWarningView_op_return_burn", mock_context_manager=mock_psbt_with_one_burning_op_return_loaded),
+                ScreenshotConfig(psbt_views.PSBTMathView, screenshot_name="PSBTMathView_op_return_burns_sats",                        mock_context_manager=mock_psbt_with_one_burning_op_return_loaded),
+                ScreenshotConfig(psbt_views.PSBTOpReturnView, dict(op_return_num=1), screenshot_name="PSBTOpReturnView_burns_sats",   mock_context_manager=mock_psbt_with_one_burning_op_return_loaded),
+                ScreenshotConfig(psbt_views.PSBTSurplusDerivationPathsView),
+                ScreenshotConfig(psbt_views.PSBTMixedDerivationPathTypesView),
+                ScreenshotConfig(psbt_views.PSBTMalformedOpReturnView),
+                ScreenshotConfig(psbt_views.PSBTUnsupportedDerivationPathView),
+                ScreenshotConfig(psbt_views.PSBTOutputOwnershipContradictionView),
+                ScreenshotConfig(psbt_views.PSBTInputOwnershipContradictionView),
+                ScreenshotConfig(psbt_views.PSBTMissingInputScriptView),
+                ScreenshotConfig(psbt_views.PSBTInputScriptMismatchView),
+                ScreenshotConfig(psbt_views.PSBTExtraneousInputScriptView),
+                ScreenshotConfig(psbt_views.PSBTUnsupportedScriptPathView),
+                ScreenshotConfig(psbt_views.PSBTUnexpectedChangeDerivationPathView, dict(derivation_path=embit.bip32.parse_path("m/84h/1h/5h/1/0"))),
+                ScreenshotConfig(psbt_views.PSBTUnverifiableMixedInputBasePathsView),
+                ScreenshotConfig(psbt_views.PSBTUnsortedMultisigKeysView),
+                ScreenshotConfig(psbt_views.PSBTInputDescriptorMismatchView),
+                ScreenshotConfig(psbt_views.PSBTAddressVerificationFailedView, dict(is_change=True),  screenshot_name="PSBTAddressVerificationFailedView_multisig_change"),
+                ScreenshotConfig(psbt_views.PSBTAddressVerificationFailedView, dict(is_change=False), screenshot_name="PSBTAddressVerificationFailedView_multisig_selftransfer"),
+                ScreenshotConfig(psbt_views.PSBTOutputOwnershipClaimFailedView),
+                ScreenshotConfig(psbt_views.PSBTInputOwnershipClaimFailedView),
+                ScreenshotConfig(psbt_views.PSBTNegativeFeeView),
+                ScreenshotConfig(psbt_views.PSBTSeedCannotSignView),
+                ScreenshotConfig(psbt_views.PSBTInputAmountVerificationFailedView),
+                ScreenshotConfig(psbt_views.PSBTMissingInputUtxoView),
                 ScreenshotConfig(psbt_views.PSBTFinalizeView,     mock_context_manager=mock_multisig_psbt_loaded),
                 #ScreenshotConfig(PSBTSignedQRDisplayViewScreenshotConfig),
                 ScreenshotConfig(psbt_views.PSBTSigningErrorView, mock_context_manager=mock_multisig_psbt_loaded),
@@ -445,6 +577,8 @@ def generate_screenshots(locale):
             "Settings Views": settings_views_list + [
                 ScreenshotConfig(settings_views.IOTestView),
                 ScreenshotConfig(settings_views.DonateView),
+                ScreenshotConfig(settings_views.VersionView, mock_context_manager=mock_version_to_most_recent_release),
+                ScreenshotConfig(settings_views.VersionView, screenshot_name="VersionView_current_git_state"),
                 ScreenshotConfig(settings_views.SettingsIngestSettingsQRView, dict(data=settingsqr_data_persistent),     screenshot_name="SettingsIngestSettingsQRView_persistent"),
                 ScreenshotConfig(settings_views.SettingsIngestSettingsQRView, dict(data=settingsqr_data_not_persistent), screenshot_name="SettingsIngestSettingsQRView_not_persistent"),
                 ScreenshotConfig(settings_views.SettingsSelectionRequiredWarningView, dict(attr_name=SettingsConstants.SETTING__SCRIPT_TYPES)),
