@@ -1,61 +1,91 @@
-from base64 import b64encode
-from functools import lru_cache
-import json
 import os
+import struct
 import subprocess
+
+from . import msg
 
 def do_req(f, req):
     cmd = os.path.join(os.path.dirname(__file__), "mweb")
-    req = json.dumps(req)
-    res = subprocess.run([cmd, f, req], capture_output=True, text=True)
-    try:
-        return json.loads(res.stdout)
-    except json.JSONDecodeError:
-        raise ValueError(res.stderr)
+    res = subprocess.run([cmd, f], input=req, capture_output=True)
+    if res.stdout: return res.stdout
+    raise ValueError(res.stderr.decode())
 
-def b64(b): return b64encode(b).decode()
+_mweb_addr_cache = {}
+_pkh_addr_cache = {}
 
-def addresses(key, i=0, j=500):
-    return _addresses(key.child(0x80000000).key.secret,
-                      key.child(0x80000001).key.sec(), i, j)
+def addresses(key, i=None, j=None):
+    global _mweb_addr_cache
+    scan = key.child(0x80000000).key.secret
+    spendPub = key.child(0x80000001).key.sec()
+    if i is None and j is None:
+        if not (res := _mweb_addr_cache.get((scan, spendPub))):
+            if len(_mweb_addr_cache) > 10:
+                _mweb_addr_cache.clear()
+            res = _addresses(scan, spendPub, 0, 500)
+            _mweb_addr_cache[scan, spendPub] = res
+        return res
+    return _addresses(scan, spendPub, i, j)
 
-@lru_cache
 def _addresses(scan, spendPub, i, j):
-    return do_req("Addresses", {
-        "Scan": b64(scan),
-        "SpendPub": b64(spendPub),
-        "From": i,
-        "To": j,
-    })["Address"]
+    res = []
+    for k in range(i, j, 20):
+        m = bytearray()
+        msg.put_bytes(m, scan)
+        msg.put_bytes(m, spendPub)
+        msg.put_int(m, k)
+        msg.put_int(m, min(k + 20, j))
+        res.extend(msg.get_strs(do_req("Addresses", m))[0])
+    return res
 
-@lru_cache
-def addresses_pub_key_hash(xpub, i=0, j=1000):
-    return do_req("AddressesPubKeyHash", {
-        "XPub": xpub,
-        "From": i,
-        "To": j,
-    })["Address"]
+def addresses_pub_key_hash(xpub, i=None, j=None):
+    global _pkh_addr_cache
+    if i is None and j is None:
+        if not (res := _pkh_addr_cache.get(xpub)):
+            if len(_pkh_addr_cache) > 10:
+                _pkh_addr_cache.clear()
+            res = _addresses_pub_key_hash(xpub, 0, 1000)
+            _pkh_addr_cache[xpub] = res
+        return res
+    return _addresses_pub_key_hash(xpub, i, j)
 
-def psbt_get_recipients(psbtB64):
-    return do_req("PsbtGetRecipients", {
-        "PsbtB64": psbtB64,
-    })
+def _addresses_pub_key_hash(xpub, i, j):
+    res = []
+    for k in range(i, j, 40):
+        m = bytearray()
+        msg.put_bytes(m, xpub.encode())
+        msg.put_int(m, k)
+        msg.put_int(m, min(k + 40, j))
+        res.extend(msg.get_strs(do_req("AddressesPubKeyHash", m))[0])
+    return res
 
-def psbt_sign(psbtB64, key):
-    return do_req("PsbtSign", {
-        "PsbtB64": psbtB64,
-        "Scan": b64(key.child(0x80000000).key.secret),
-        "Spend": b64(key.child(0x80000001).key.secret),
-    })["PsbtB64"]
+def psbt_get_recipients(psbt):
+    m = bytearray()
+    msg.put_bytes(m, psbt)
+    m = do_req("PsbtGetRecipients", m)
+    recipients, off = msg.get_recipients(m)
+    inputs, off = msg.get_strs(m, off)
+    fee, = struct.unpack_from("<q", m, off)
+    return {
+        "Recipient": recipients,
+        "InputAddress": inputs,
+        "Fee": fee,
+    }
 
-def psbt_sign_pub_key_hash(psbtB64, key, index):
-    return do_req("PsbtSignPubKeyHash", {
-        "PsbtB64": psbtB64,
-        "PrivKey": b64(key),
-        "Index": index,
-    })["PsbtB64"]
+def psbt_sign(psbt, key):
+    m = bytearray()
+    msg.put_bytes(m, psbt)
+    msg.put_bytes(m, key.child(0x80000000).key.secret)
+    msg.put_bytes(m, key.child(0x80000001).key.secret)
+    return do_req("PsbtSign", m)
 
-def psbt_finalize(psbtB64):
-    return do_req("PsbtFinalize", {
-        "PsbtB64": psbtB64,
-    })["PsbtB64"]
+def psbt_sign_pub_key_hash(psbt, key, index):
+    m = bytearray()
+    msg.put_bytes(m, psbt)
+    msg.put_bytes(m, key)
+    msg.put_int(m, index)
+    return do_req("PsbtSignPubKeyHash", m)
+
+def psbt_finalize(psbt):
+    m = bytearray()
+    msg.put_bytes(m, psbt)
+    return do_req("PsbtFinalize", m)

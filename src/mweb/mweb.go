@@ -1,80 +1,83 @@
 package main
 
-import "C"
-
 import (
-	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
-	"strings"
 
 	"github.com/ltcmweb/ltcd/chaincfg"
-	"github.com/ltcmweb/ltcd/ltcutil/psbt"
 	"github.com/ltcmweb/mwebd/sign"
 )
 
 func main() {
-	resp, err := makeReq(os.Args[1], os.Args[2])
+	resp, err := doReq(os.Args[1], os.Stdin)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 	} else {
-		fmt.Println(resp)
+		resp.Serialize(os.Stdout)
 	}
 }
 
-//export mweb
-func mweb(fn, req *C.char) *C.char {
-	resp, err := makeReq(C.GoString(fn), C.GoString(req))
-	if err != nil {
-		return C.CString(err.Error())
-	} else {
-		return C.CString(resp)
-	}
-}
-
-func doReq[Req, Resp any](f func(*Req) (Resp, error), arg string) (s string, err error) {
-	var req Req
-	if err = json.Unmarshal([]byte(arg), &req); err != nil {
-		return
-	}
-	resp, err := f(&req)
-	if err != nil {
-		return
-	}
-	b, _ := json.Marshal(resp)
-	return string(b), nil
-}
-
-func makeReq(fn, req string) (string, error) {
+func doReq(fn string, r io.Reader) (sign.Serializer, error) {
 	switch fn {
 	case "Addresses":
-		return doReq(func(req *sign.AddressesRequest) (sign.AddressesResponse, error) {
-			return sign.Addresses(req, &chaincfg.MainNetParams), nil
-		}, req)
+		var req sign.AddressesRequest
+		if err := req.Deserialize(r); err != nil {
+			return nil, err
+		}
+		resp := sign.Addresses(&req, &chaincfg.MainNetParams)
+		return &resp, nil
 	case "AddressesPubKeyHash":
-		return doReq(func(req *sign.AddressesPubKeyHashRequest) (sign.AddressesResponse, error) {
-			return sign.AddressesPubKeyHash(req, &chaincfg.MainNetParams)
-		}, req)
+		var req sign.AddressesPubKeyHashRequest
+		if err := req.Deserialize(r); err != nil {
+			return nil, err
+		}
+		resp, err := sign.AddressesPubKeyHash(&req, &chaincfg.MainNetParams)
+		if err != nil {
+			return nil, err
+		}
+		return &resp, nil
 	case "PsbtGetRecipients":
-		return doReq(func(req *sign.Psbt) (sign.PsbtGetRecipientsResponse, error) {
-			return sign.PsbtGetRecipients(req, &chaincfg.MainNetParams)
-		}, req)
+		var req sign.Psbt
+		if err := req.Deserialize(r); err != nil {
+			return nil, err
+		}
+		resp, err := sign.PsbtGetRecipients(&req, &chaincfg.MainNetParams)
+		if err != nil {
+			return nil, err
+		}
+		return &resp, nil
 	case "PsbtSign":
-		return doReq(sign.PsbtSign, req)
+		var req sign.PsbtSignRequest
+		if err := req.Deserialize(r); err != nil {
+			return nil, err
+		}
+		resp, err := sign.PsbtSign(&req)
+		if err != nil {
+			return nil, err
+		}
+		return resp, nil
 	case "PsbtSignPubKeyHash":
-		return doReq(sign.PsbtSignPubKeyHash, req)
+		var req sign.PsbtSignPubKeyHashRequest
+		if err := req.Deserialize(r); err != nil {
+			return nil, err
+		}
+		resp, err := sign.PsbtSignPubKeyHash(&req)
+		if err != nil {
+			return nil, err
+		}
+		return resp, nil
 	case "PsbtFinalize":
-		return doReq(func(req *sign.Psbt) (resp sign.Psbt, err error) {
-			p, err := psbt.NewFromRawBytes(strings.NewReader(req.PsbtB64), true)
-			if err != nil {
-				return
-			}
-			if err = psbt.MaybeFinalizeAll(p); err != nil {
-				return
-			}
-			resp.PsbtB64, err = p.B64Encode()
-			return
-		}, req)
+		var req sign.Psbt
+		if err := req.Deserialize(r); err != nil {
+			return nil, err
+		}
+		resp, err := sign.PsbtFinalize(&req)
+		if err != nil {
+			return nil, err
+		}
+		return resp, nil
 	}
-	return "", nil
+	return nil, errors.New("unknown function")
 }
