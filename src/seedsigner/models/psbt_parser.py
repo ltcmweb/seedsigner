@@ -624,7 +624,8 @@ class PSBTParser():
         if rt == False:
             return False
 
-        self._reject_if_seed_cannot_sign()
+        if not isinstance(self.psbt, MwebPsbt):
+            self._reject_if_seed_cannot_sign()
 
         rt = self._parse_outputs(child_key_derivation_cache)
         if rt == False:
@@ -635,7 +636,8 @@ class PSBTParser():
             # milder input finding was held and is grounds for rejecting the psbt.
             raise self.held_input_findings[0]
 
-        self._evaluate_change_derivation_paths()
+        if not isinstance(self.psbt, MwebPsbt):
+            self._evaluate_change_derivation_paths()
 
         self._evaluate_input_base_paths()
 
@@ -815,12 +817,6 @@ class PSBTParser():
                     # other party spends from a different script type or multisig wallet,
                     # which is allowed by BIP-174 and BIP-78.
                     raise RuntimeError("Mixed inputs in the transaction")
-        if isinstance(self.psbt, MwebPsbt):
-            for x in self.psbt.info["Recipient"]:
-                self.input_amount += int(x["Value"])
-            self.input_amount += int(self.psbt.info["Fee"])
-            self.num_inputs = len(self.psbt.info["InputAddress"])
-            self.policy = {"type": "mweb"}
 
             # Now check each verified claim against the input's committed script. We read
             # the entries from the input's own maps so that each taproot entry's leaf
@@ -878,6 +874,13 @@ class PSBTParser():
                 self.held_input_findings.append(PSBTUnsupportedScriptPathError("Input can only be signed through a taproot script path spend"))
 
             self.verified_input_derivation_paths.append(script_committed_derivation_paths)
+
+        if isinstance(self.psbt, MwebPsbt):
+            for x in self.psbt.info["Recipient"]:
+                self.verified_input_amount += int(x["Value"])
+            self.verified_input_amount += int(self.psbt.info["Fee"])
+            self.num_inputs = len(self.psbt.info["InputAddress"])
+            self.policy = {"type": "mweb"}
 
 
     @staticmethod
@@ -1090,7 +1093,7 @@ class PSBTParser():
         # Asking the PSBT for its transaction rebuilds that entire transaction from
         # scratch on every single request. The outputs are consulted a dozen times
         # over the course of the loop below, so grab them once now.
-        vout = self.psbt.tx.vout
+        vout = self.psbt.tx.vout if self.psbt.outputs else []
 
         for i, out in enumerate(self.psbt.outputs):
             out_policy = PSBTParser._get_policy(out, vout[i].script_pubkey, self.psbt.xpubs, child_key_derivation_cache)
@@ -1370,8 +1373,8 @@ class PSBTParser():
                         "output_index": i,
                         "address": x["Address"],
                         "amount": int(x["Value"]),
-                        "fingerprint": [self.seed.get_fingerprint(self.network)],
-                        "derivation_path": [derivation_path],
+                        "verified_derivation_path": bip32.parse_path(derivation_path),
+                        "address_index_beyond_window": False,
                     })
                     self.change_amount += int(x["Value"])
                 if x["Address"] in recv_addrs:
@@ -2475,7 +2478,7 @@ class PSBTParser():
                 if derivation:
                     derivation = bip32.parse_path(derivation)
                     public_key = self.root.derive(derivation).key.to_public()
-                    derivation_path_obj = DerivationPath(signing_seed_fingerprint, derivation)
+                    derivation_path_obj = DerivationPath(self.root.my_fingerprint, derivation)
                     scope.bip32_derivations[public_key] = derivation_path_obj
 
         for inp in self.psbt.inputs:
@@ -2500,7 +2503,10 @@ class PSBTParser():
             Used to decide whether the fee is high relative to what is actually being
             sent, and whether to warn.
         """
-        total = sum(out.value for out in self.psbt.tx.vout)
+        if isinstance(self.psbt, MwebPsbt):
+            total = sum(int(out["Value"]) for out in self.psbt.info["Recipient"])
+        else:
+            total = sum(out.value for out in self.psbt.tx.vout)
 
         if include_change:
             return total

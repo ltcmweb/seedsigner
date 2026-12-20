@@ -545,10 +545,6 @@ class PSBTChangeDetailsView(BasePSBTChangeView):
                     else:
                         title = _("Unverified Self-Transfer")
 
-        elif change_data["address"].startswith("ltcmweb1"):
-            is_change_addr_verified = True
-            button_data = [self.NEXT]
-
         else:
             # The PSBTParser already proves that single sig change outputs are owned by
             # this seed.
